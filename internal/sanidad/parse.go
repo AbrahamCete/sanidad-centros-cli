@@ -75,6 +75,7 @@ func extractZipMembers(zipBytes []byte, targets map[string]bool) (map[string][]b
 	seenFold := make(map[string]string, len(zr.File))
 	extracted := make(map[string][]byte, len(targets))
 	var totalDecompressed int64
+	var declaredTotal uint64
 
 	for _, f := range zr.File {
 		if err := validateZipMemberName(f.Name); err != nil {
@@ -94,13 +95,18 @@ func extractZipMembers(zipBytes []byte, targets map[string]bool) (map[string][]b
 		if f.FileInfo().IsDir() {
 			continue
 		}
+		// Enforce declared decompressed caps on ALL archive members, including non-targets.
+		if f.UncompressedSize64 > maxZipEntryDecompressed {
+			return nil, &UpstreamError{Message: fmt.Sprintf("ZIP member %q exceeds %d-byte decompressed limit", StripControlAndBiDi(f.Name), maxZipEntryDecompressed)}
+		}
+		declaredTotal += f.UncompressedSize64
+		if declaredTotal > maxZipTotalDecompressed {
+			return nil, &UpstreamError{Message: fmt.Sprintf("ZIP archive exceeds %d-byte total decompressed limit", maxZipTotalDecompressed)}
+		}
 		if _, want := targets[f.Name]; !want {
 			continue
 		}
 
-		if f.UncompressedSize64 > maxZipEntryDecompressed {
-			return nil, &UpstreamError{Message: fmt.Sprintf("ZIP member %q exceeds %d-byte decompressed limit", StripControlAndBiDi(f.Name), maxZipEntryDecompressed)}
-		}
 		remaining := int64(maxZipTotalDecompressed) - totalDecompressed
 		if remaining <= 0 {
 			return nil, &UpstreamError{Message: fmt.Sprintf("ZIP archive exceeds %d-byte total decompressed limit", maxZipTotalDecompressed)}
@@ -343,6 +349,37 @@ func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
 	}, nil
 }
 
+var expectedCNHFunctionalStructureHeader = []string{
+	"ccn",
+	"codcnh",
+	"nombre centro",
+	"cod provincia",
+	"provincia",
+	"cod ccaa",
+	"ccaa",
+	"ad",
+	"cod concierto",
+	"concierto",
+	"forma parte complejo",
+	"codidcom",
+	"nombre del complejo",
+	"es comlejo",
+	"alta",
+	"tac",
+	"rmn",
+	"gam",
+	"hem",
+	"asd",
+	"lit",
+	"bco",
+	"ali",
+	"spect",
+	"pet",
+	"mamo",
+	"do",
+	"dial",
+}
+
 func parseCNHFunctionalStructure(raw []byte) (map[string]*HospitalFunctionalStructure, []string, error) {
 	rows, err := readDelimitedLatin1(raw, '\t')
 	if err != nil {
@@ -352,11 +389,13 @@ func parseCNHFunctionalStructure(raw []byte) (map[string]*HospitalFunctionalStru
 		return nil, nil, errors.New("no functional structure rows")
 	}
 	hdr := rows[0]
-	if len(hdr) != 28 {
-		return nil, nil, fmt.Errorf("header has %d columns, expected 28", len(hdr))
+	if len(hdr) != len(expectedCNHFunctionalStructureHeader) {
+		return nil, nil, fmt.Errorf("header has %d columns, expected %d", len(hdr), len(expectedCNHFunctionalStructureHeader))
 	}
-	if FoldSearch(hdr[1]) != "codcnh" || FoldSearch(hdr[15]) != "tac" || FoldSearch(hdr[27]) != "dial" {
-		return nil, nil, errors.New("unexpected header columns")
+	for i, want := range expectedCNHFunctionalStructureHeader {
+		if FoldSearch(hdr[i]) != want {
+			return nil, nil, fmt.Errorf("column %d header mismatch (got %q)", i+1, StripControlAndBiDi(hdr[i]))
+		}
 	}
 
 	out := make(map[string]*HospitalFunctionalStructure, len(rows)-1)
@@ -657,35 +696,33 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 
 	// Optional lookups: center types, management modes, teaching accreditation specialties.
 	typeByCode := make(map[string]string)
-	if raw, ok := files["SIAP_TIPOCENTRO.txt"]; ok {
-		if rows, rerr := readDelimitedLatin1(raw, ';'); rerr == nil {
-			for _, r := range rows {
-				if len(r) == 2 && strings.TrimSpace(r[0]) != "" {
-					typeByCode[strings.TrimSpace(r[0])] = strings.TrimSpace(r[1])
-				}
+	loadOptionalLookup := func(member string, dst map[string]string) {
+		raw, ok := files[member]
+		if !ok {
+			return
+		}
+		rows, rerr := readDelimitedLatin1(raw, ';')
+		if rerr != nil {
+			warnings = append(warnings, fmt.Sprintf("failed to parse optional %s; lookup values will be omitted", member))
+			return
+		}
+		bad := 0
+		for _, r := range rows {
+			if len(r) != 2 || strings.TrimSpace(r[0]) == "" {
+				bad++
+				continue
 			}
+			dst[strings.TrimSpace(r[0])] = strings.TrimSpace(r[1])
+		}
+		if bad > 0 {
+			warnings = append(warnings, fmt.Sprintf("skipped %d malformed row(s) in %s", bad, member))
 		}
 	}
+	loadOptionalLookup("SIAP_TIPOCENTRO.txt", typeByCode)
 	modeByCode := make(map[string]string)
-	if raw, ok := files["SIAP_MOD_GESTIONES.txt"]; ok {
-		if rows, rerr := readDelimitedLatin1(raw, ';'); rerr == nil {
-			for _, r := range rows {
-				if len(r) == 2 && strings.TrimSpace(r[0]) != "" {
-					modeByCode[strings.TrimSpace(r[0])] = strings.TrimSpace(r[1])
-				}
-			}
-		}
-	}
+	loadOptionalLookup("SIAP_MOD_GESTIONES.txt", modeByCode)
 	acredByCenter := make(map[string]string)
-	if raw, ok := files["SIAP_ACRED_DOCEN.txt"]; ok {
-		if rows, rerr := readDelimitedLatin1(raw, ';'); rerr == nil {
-			for _, r := range rows {
-				if len(r) == 2 && strings.TrimSpace(r[0]) != "" {
-					acredByCenter[strings.TrimSpace(r[0])] = strings.TrimSpace(r[1])
-				}
-			}
-		}
-	}
+	loadOptionalLookup("SIAP_ACRED_DOCEN.txt", acredByCenter)
 
 	// Parse primary care centers (14 cols, headerless).
 	centerRows, err := readDelimitedLatin1(files["SIAP_CENTROS.txt"], ';')

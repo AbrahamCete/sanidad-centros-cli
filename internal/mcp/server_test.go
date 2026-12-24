@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -400,4 +401,333 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+func TestMCPValidationBoundaries(t *testing.T) {
+	nested := func(n int) string {
+		return strings.Repeat(`{"a":`, n) + "1" + strings.Repeat("}", n)
+	}
+	// Root object depth=1, params depth=2, nested(n) adds n object levels.
+	lineDepth64 := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"_meta":` + nested(62) + `}}`
+	lineDepth65 := `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"_meta":` + nested(63) + `}}`
+
+	var hits atomic.Int32
+	srv := startMockMCPServer(t, 0, &hits)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0))
+
+	resps, _, err := runBatch(t, client, []string{lineDepth64, lineDepth65})
+	if err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if len(resps) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(resps))
+	}
+	if resps[0]["result"] == nil || resps[0]["error"] != nil {
+		t.Fatalf("depth-64 frame must be accepted, got %v", resps[0])
+	}
+	if resps[1]["error"] == nil || resps[1]["id"] != nil {
+		t.Fatalf("depth-65 frame must be rejected with id:null, got %v", resps[1])
+	}
+	errObj := resps[1]["error"].(map[string]any)
+	if !strings.Contains(errObj["message"].(string), "JSON nesting depth exceeded") {
+		t.Fatalf("unexpected depth-65 error: %v", errObj)
+	}
+
+	if err := validateJSONFrame([]byte(`{"a":1,"\u0061":2}`)); err == nil || !strings.Contains(err.Error(), "duplicate key") {
+		t.Fatalf("escaped duplicate key must be rejected, got %v", err)
+	}
+	if err := validateJSONFrame([]byte(`{"s":"\uD83D\uDE00"}`)); err != nil {
+		t.Fatalf("valid surrogate pair must be accepted, got %v", err)
+	}
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i := 0; i < 260; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`"k`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`":1`)
+	}
+	sb.WriteByte('}')
+	if err := validateJSONFrame([]byte(sb.String())); err == nil || !strings.Contains(err.Error(), "key count limit exceeded") {
+		t.Fatalf("260-key object must be rejected, got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits, got %d", hits.Load())
+	}
+}
+
+func TestMCPWireIDAndFrameBoundaries(t *testing.T) {
+	srv := startMockMCPServer(t, 0, nil)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0))
+
+	t.Run("wire ID 1024 bytes accepted and 1025 bytes rejected", func(t *testing.T) {
+		okID := strings.Repeat("x", 1022) // token length = 1022 + 2 quotes = 1024
+		badID := strings.Repeat("x", 1023)
+		lines := []string{
+			`{"jsonrpc":"2.0","id":"` + okID + `","method":"ping"}`,
+			`{"jsonrpc":"2.0","id":"` + badID + `","method":"ping"}`,
+		}
+		resps, _, err := runBatch(t, client, lines)
+		if err != nil {
+			t.Fatalf("ServeStdio failed: %v", err)
+		}
+		if len(resps) != 2 {
+			t.Fatalf("expected 2 responses, got %d", len(resps))
+		}
+		if resps[0]["result"] == nil || resps[0]["id"] != okID {
+			t.Fatalf("1024-byte wire ID must be accepted, got id=%v error=%v", resps[0]["id"], resps[0]["error"])
+		}
+		if resps[1]["error"] == nil || resps[1]["id"] != nil {
+			t.Fatalf("1025-byte wire ID must be rejected with id:null, got %v", resps[1])
+		}
+		if msg := resps[1]["error"].(map[string]any)["message"].(string); !strings.Contains(msg, "id exceeds 1024-byte wire limit") {
+			t.Fatalf("unexpected ID-limit error: %q", msg)
+		}
+	})
+
+	t.Run("exact 2 MiB frame accepted and 2 MiB+1 rejected", func(t *testing.T) {
+		base := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+		exact := base + strings.Repeat(" ", maxFrameBytes-len(base))
+		if len(exact) != maxFrameBytes {
+			t.Fatalf("test setup: len=%d want %d", len(exact), maxFrameBytes)
+		}
+		var out bytes.Buffer
+		err := ServeStdio(context.Background(), client, "0.1.0", strings.NewReader(exact+"\n"), &out)
+		if err != nil {
+			t.Fatalf("exact 2 MiB frame ServeStdio failed: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("invalid response JSON for exact frame: %v (%q)", err, out.String())
+		}
+		if resp["result"] == nil || resp["error"] != nil {
+			t.Fatalf("exact 2 MiB frame must be accepted, got %v", resp)
+		}
+
+		over := exact + " "
+		out.Reset()
+		err = ServeStdio(context.Background(), client, "0.1.0", strings.NewReader(over+"\n"), &out)
+		if err != nil {
+			t.Fatalf("over-limit frame ServeStdio failed: %v", err)
+		}
+		resp = nil
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Fatalf("invalid response JSON for over-limit frame: %v (%q)", err, out.String())
+		}
+		if resp["error"] == nil || resp["id"] != nil {
+			t.Fatalf("2 MiB+1 frame must be rejected with id:null, got %v", resp)
+		}
+		if msg := resp["error"].(map[string]any)["message"].(string); !strings.Contains(msg, "frame exceeds") {
+			t.Fatalf("unexpected frame-limit error: %q", msg)
+		}
+	})
+}
+
+type blockingIDWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	blockOn string
+	blocked chan struct{}
+	release chan struct{}
+}
+
+func (w *blockingIDWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.blockOn) {
+		select {
+		case <-w.blocked:
+		default:
+			close(w.blocked)
+		}
+		<-w.release
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func TestMCPActiveIDReservedWhileWriterBlocked(t *testing.T) {
+	srv := startMockMCPServer(t, 0, nil)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0), sanidad.WithCacheTTL(0))
+
+	pr, pw := io.Pipe()
+	w := &blockingIDWriter{
+		blockOn: `"id":"dup"`,
+		blocked: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- serveStdio(context.Background(), client, "0.1.0", pr, w, serveOptions{
+			toolTimeout:     5 * time.Second,
+			eofDrainTimeout: 2 * time.Second,
+		})
+	}()
+
+	writeLine := func(s string) {
+		_, _ = io.WriteString(pw, s+"\n")
+	}
+	writeLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
+	writeLine(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	time.Sleep(30 * time.Millisecond)
+	writeLine(`{"jsonrpc":"2.0","id":"dup","method":"ping"}`)
+	select {
+	case <-w.blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer never reached blocked Write for first dup response")
+	}
+	writeLine(`{"jsonrpc":"2.0","id":"dup","method":"ping"}`)
+	time.Sleep(80 * time.Millisecond)
+	close(w.release)
+	_ = pw.Close()
+
+	if err := <-done; err != nil {
+		t.Fatalf("serveStdio error: %v", err)
+	}
+
+	w.mu.Lock()
+	raw := w.buf.String()
+	w.mu.Unlock()
+
+	var parsed []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid output line %q: %v", line, err)
+		}
+		parsed = append(parsed, m)
+	}
+	dupOK := 0
+	dupRejected := 0
+	for _, m := range parsed {
+		if m["id"] == "dup" && m["result"] != nil {
+			dupOK++
+		}
+		if m["id"] == nil && m["error"] != nil {
+			if msg, _ := m["error"].(map[string]any)["message"].(string); strings.Contains(msg, "duplicate in-flight request id") {
+				dupRejected++
+			}
+		}
+	}
+	if dupOK != 1 || dupRejected != 1 {
+		t.Fatalf("expected 1 accepted + 1 duplicate-rejected ping, got ok=%d rejected=%d raw=%s", dupOK, dupRejected, raw)
+	}
+}
+
+func TestMCPPreIOValidationZeroUpstreamHits(t *testing.T) {
+	var hits atomic.Int32
+	srv := startMockMCPServer(t, 0, &hits)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0))
+
+	lines := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sanidad_search_hospitals","arguments":{"limit":0}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sanidad_search_hospitals","arguments":{"query":"---"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sanidad_get_hospital","arguments":{"codcnh":"abc"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sanidad_search_hospitals","arguments":{"bogus":"1"}}}`,
+	}
+	resps, rawOut, err := runBatch(t, client, lines)
+	if err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if len(resps) != 5 {
+		t.Fatalf("expected 5 responses, got %d: %s", len(resps), rawOut)
+	}
+	for i := 1; i < 5; i++ {
+		res, ok := resps[i]["result"].(map[string]any)
+		if !ok || res["isError"] != true {
+			t.Fatalf("response %d must be isError:true validation envelope, got %v", i, resps[i])
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("pre-I/O validation must make 0 upstream hits, got %d", hits.Load())
+	}
+}
+
+func TestMCPSmallFrameFallback(t *testing.T) {
+	srv := startMockMCPServer(t, 0, nil)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0), sanidad.WithCacheTTL(0))
+
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sanidad_search_hospitals","arguments":{}}}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	err := serveStdio(context.Background(), client, "0.1.0", strings.NewReader(in), &out, serveOptions{
+		maxResponseFrame: 512,
+		toolTimeout:      5 * time.Second,
+		eofDrainTimeout:  2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("small-frame fallback must not fail serveStdio: %v", err)
+	}
+	raw := strings.TrimSpace(out.String())
+	lines := strings.Split(raw, "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 response lines, got %d: %q", len(lines), raw)
+	}
+	for _, line := range lines {
+		if len(line) > 512 {
+			t.Fatalf("response line exceeds 512-byte small frame cap: len=%d", len(line))
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("invalid JSON line under small frame: %v (%q)", err, line)
+		}
+	}
+	if !strings.Contains(raw, "response exceeded 512-byte frame limit") {
+		t.Fatalf("expected tools/list frame-limit error fallback, got: %q", raw)
+	}
+	if !strings.Contains(raw, "response_too_large") {
+		t.Fatalf("expected tool call response_too_large fallback, got: %q", raw)
+	}
+}
+
+func TestMCPC1WireEscaping(t *testing.T) {
+	cnhZip := buildMCPTestZip(t, map[string]string{
+		"DIRECTORIO DE CENTROS.txt": strings.Join([]string{
+			"CCN\tCODCNH\tNombre Centro\tDirección\tTeléfono\tCód. Municipio\tMunicipio\tCód. Provincia\tProvincia\tCód. CCAA\tCCAA\tCódigo Postal\tCAMAS\tCód. Clase de Centro\tClase de Centro\tCód. Dep. Funcional\tDependencia Funcional\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tALTA\tEmail",
+			"1531000730\t310121\tHospital \u0085\u009b Test\tCalle 1\t848435000\t310977\tEstella\t31\tNavarra\t15\tNavarra\t31200\t108\tC11\tHospitales Generales\t2\tServicios Autonómicos\tN\t\t\tN\tx@example.es",
+		}, "\r\n") + "\r\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sanidad.PathCNH2024 {
+			_, _ = w.Write(cnhZip)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0), sanidad.WithCacheTTL(0))
+
+	lines := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sanidad_search_hospitals","arguments":{"ccaa":"15"}}}`,
+	}
+	resps, rawOut, err := runBatch(t, client, lines)
+	if err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	if len(resps) != 2 || resps[1]["result"] == nil {
+		t.Fatalf("expected successful tool response, got %d responses: %v", len(resps), resps)
+	}
+	if strings.ContainsRune(rawOut, '\u0085') || strings.ContainsRune(rawOut, '\u009b') {
+		t.Fatalf("raw C1 control leaked on MCP wire: %q", rawOut)
+	}
+	if !strings.Contains(rawOut, `\u0085`) || !strings.Contains(rawOut, `\u009b`) {
+		t.Fatalf("expected C1 controls escaped as \\u00xx on MCP wire: %q", rawOut)
+	}
 }

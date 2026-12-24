@@ -37,6 +37,13 @@ jobs:
       - name: Test with race detector
         run: go test -race -cover -count=1 ./...
 
+      - name: Compile Windows test binaries
+        run: |
+          for pkg in ./cmd/sanidad-centros ./internal/cli ./internal/mcp ./internal/sanidad; do
+            name=$(printf '%s' "${pkg#./}" | tr '/' '_')
+            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/${name}.test.exe" "$pkg"
+          done
+
       - name: Cross-compile all release targets
         run: |
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do

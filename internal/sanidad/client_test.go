@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -281,7 +282,11 @@ func TestRetryPolicy(t *testing.T) {
 		{name: "504 zero retries", status: 504, wantAttempts: 1, wantErr: true},
 		{name: "503 absent Retry-After retries once", status: 503, secondOK: true, wantAttempts: 2, wantErr: false},
 		{name: "503 valid Retry-After<=5s retries once", status: 503, retryAfter: []string{" 2\t"}, secondOK: true, wantAttempts: 2, wantErr: false},
+		{name: "503 exact Retry-After=5s retries once", status: 503, retryAfter: []string{"5"}, secondOK: true, wantAttempts: 2, wantErr: false},
 		{name: "503 Retry-After>5s fails closed zero retry", status: 503, retryAfter: []string{"6"}, secondOK: true, wantAttempts: 1, wantErr: true},
+		{name: "503 Retry-After max int64 fails closed zero retry", status: 503, retryAfter: []string{"9223372036854775807"}, secondOK: true, wantAttempts: 1, wantErr: true},
+		{name: "503 Retry-After 2^55 wraparound fails closed zero retry", status: 503, retryAfter: []string{"36028797018963968"}, secondOK: true, wantAttempts: 1, wantErr: true},
+		{name: "503 Retry-After 18446744073709 fails closed zero retry", status: 503, retryAfter: []string{"18446744073709"}, secondOK: true, wantAttempts: 1, wantErr: true},
 		{name: "503 blank Retry-After fails closed zero retry", status: 503, retryAfter: []string{"   "}, secondOK: true, wantAttempts: 1, wantErr: true},
 		{name: "503 conflicting multi-header fails closed", status: 503, retryAfter: []string{"1", "2"}, secondOK: true, wantAttempts: 1, wantErr: true},
 		{name: "503 negative Retry-After fails closed", status: 503, retryAfter: []string{"-1"}, secondOK: true, wantAttempts: 1, wantErr: true},
@@ -644,4 +649,302 @@ func TestReadBoundedBodyExactLimit(t *testing.T) {
 	if _, err := readBoundedBody(io.LimitReader(bytes.NewReader(nil), 0), 1024); err != nil {
 		t.Fatalf("empty reader should not error: %v", err)
 	}
+}
+
+func TestParseRetryAfterStrictlyBoundaries(t *testing.T) {
+	now := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	fallback := 500 * time.Millisecond
+	tests := []struct {
+		name      string
+		headers   []string
+		wantDelay time.Duration
+		wantRetry bool
+	}{
+		{name: "absent header uses fallback", headers: nil, wantDelay: fallback, wantRetry: true},
+		{name: "blank fails closed", headers: []string{"   "}, wantRetry: false},
+		{name: "conflicting headers fail closed", headers: []string{"1", "2"}, wantRetry: false},
+		{name: "negative fails closed", headers: []string{"-1"}, wantRetry: false},
+		{name: "exact max 5s retries", headers: []string{"5"}, wantDelay: 5 * time.Second, wantRetry: true},
+		{name: "6s fails closed", headers: []string{"6"}, wantRetry: false},
+		{name: "max int64 fails closed", headers: []string{"9223372036854775807"}, wantRetry: false},
+		{name: "2^55 nanosecond wraparound fails closed", headers: []string{"36028797018963968"}, wantRetry: false},
+		{name: "18446744073709 fails closed", headers: []string{"18446744073709"}, wantRetry: false},
+		{name: "overflow beyond int64 fails closed", headers: []string{"99999999999999999999999999"}, wantRetry: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			delay, retryable, _ := parseRetryAfterStrictly(tt.headers, now, fallback)
+			if retryable != tt.wantRetry {
+				t.Fatalf("retryable=%v, want %v (delay=%v)", retryable, tt.wantRetry, delay)
+			}
+			if tt.wantRetry && delay != tt.wantDelay {
+				t.Fatalf("delay=%v, want %v", delay, tt.wantDelay)
+			}
+			if !tt.wantRetry && delay != 0 {
+				t.Fatalf("fail-closed delay must be 0, got %v", delay)
+			}
+		})
+	}
+}
+
+func TestZipNonTargetMemberCaps(t *testing.T) {
+	t.Run("rejects oversize non-target member declared uncompressed size", func(t *testing.T) {
+		big := bytes.Repeat([]byte{'h'}, maxZipEntryDecompressed+1024)
+		zb := buildTestZip(t, map[string][]byte{
+			"DIRECTORIO DE CENTROS.txt": []byte("small"),
+			"big_hidden.bin":            big,
+		})
+		_, err := extractZipMembers(zb, map[string]bool{"DIRECTORIO DE CENTROS.txt": true})
+		if err == nil || !strings.Contains(err.Error(), "decompressed") {
+			t.Fatalf("expected oversize non-target member rejection, got %v", err)
+		}
+	})
+
+	t.Run("rejects total declared uncompressed size across non-target members", func(t *testing.T) {
+		chunk := bytes.Repeat([]byte{'H'}, 12<<20) // 3 x 12 MiB non-target = 36 MiB > 32 MiB
+		zb := buildTestZip(t, map[string][]byte{
+			"DIRECTORIO DE CENTROS.txt": []byte("small"),
+			"hidden_a.bin":              chunk,
+			"hidden_b.bin":              chunk,
+			"hidden_c.bin":              chunk,
+		})
+		_, err := extractZipMembers(zb, map[string]bool{"DIRECTORIO DE CENTROS.txt": true})
+		if err == nil || !strings.Contains(err.Error(), "total decompressed") {
+			t.Fatalf("expected total decompressed rejection for non-target members, got %v", err)
+		}
+	})
+}
+
+func TestRedactSensitiveCredentialPatterns(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       string
+		forbid   []string
+		wantPart string
+	}{
+		{
+			name:     "authorization bearer header",
+			in:       "Authorization: Bearer abc123",
+			forbid:   []string{"abc123"},
+			wantPart: "[redacted]",
+		},
+		{
+			name:     "authorization bearer with extra token",
+			in:       "authorization = Bearer tok998877",
+			forbid:   []string{"tok998877"},
+			wantPart: "[redacted]",
+		},
+		{
+			name:     "bare bearer token",
+			in:       "request failed with Bearer abc123",
+			forbid:   []string{"abc123"},
+			wantPart: "[redacted]",
+		},
+		{
+			name:     "combined URL credential and BiDi",
+			in:       "failed to fetch https://user:secret@example.com/a\u202eb?token=abc bearer: xyz123",
+			forbid:   []string{"secret", "xyz123", "\u202e", "example.com"},
+			wantPart: "[redacted-url]",
+		},
+		{
+			name:     "password and api key assignments",
+			in:       "password=hunter2 api_key: sk-123",
+			forbid:   []string{"hunter2", "sk-123"},
+			wantPart: "[redacted]",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := RedactSensitive(tt.in)
+			for _, bad := range tt.forbid {
+				if strings.Contains(got, bad) {
+					t.Fatalf("RedactSensitive leaked %q: %q", bad, got)
+				}
+			}
+			if !strings.Contains(got, tt.wantPart) {
+				t.Fatalf("RedactSensitive = %q, want substring %q", got, tt.wantPart)
+			}
+		})
+	}
+}
+
+func TestSIAPOptionalLookupWarnings(t *testing.T) {
+	baseFiles := func() map[string][]byte {
+		return map[string][]byte{
+			"SIAP_CCAA.txt":         encodeLatin1("10;\"COMUNIDAD VALENCIANA\"\r\n"),
+			"SIAP_PROVINCIAS.txt":   encodeLatin1("46;\"VALENCIA/VALÈNCIA\";10\r\n"),
+			"CH_MUNICIPIOS.txt":     encodeLatin1("\"461081\";\"46\";\"Chera\"\r\n"),
+			"SIAP_AREASALUD_CD.txt": encodeLatin1("8613;\"DEPARTAMENTO REQUENA\";10;46\r\n"),
+			"SIAP_ZONABASICA.txt":   encodeLatin1("21990;8613;\"REQUENA\"\r\n"),
+			"SIAP_CENTROS.txt": encodeLatin1(
+				`114744;8613;21990;2;"CHERA";1046000375;"CALLE ANTONIO SÁNCHEZ PLÁ, Nº 5";"CHERA";"962332200";"N";"461081";"46350";"AGÈNCIA VALENCIANA DE SALUT";"1"` + "\r\n",
+			),
+		}
+	}
+
+	t.Run("clean optional lookups emit no warnings", func(t *testing.T) {
+		parsed, err := parseAP2026Zip(sampleAPZip(t))
+		if err != nil {
+			t.Fatalf("parseAP2026Zip: %v", err)
+		}
+		for _, w := range parsed.warnings {
+			if strings.Contains(w, "SIAP_TIPOCENTRO.txt") || strings.Contains(w, "SIAP_MOD_GESTIONES.txt") || strings.Contains(w, "SIAP_ACRED_DOCEN.txt") {
+				t.Fatalf("unexpected optional lookup warning on clean data: %v", parsed.warnings)
+			}
+		}
+	})
+
+	t.Run("malformed optional lookup rows are counted in warnings", func(t *testing.T) {
+		files := baseFiles()
+		files["SIAP_TIPOCENTRO.txt"] = encodeLatin1("1;\"CENTRO SALUD\"\r\nBROKEN_ROW\r\n;\r\n")
+		files["SIAP_MOD_GESTIONES.txt"] = encodeLatin1("\"1\";\"Pública Directa\"\r\n2;A;EXTRA\r\n")
+		files["SIAP_ACRED_DOCEN.txt"] = encodeLatin1("114752;\"Familia\"\r\nBAD\r\n")
+		parsed, err := parseAP2026Zip(buildTestZip(t, files))
+		if err != nil {
+			t.Fatalf("parseAP2026Zip: %v", err)
+		}
+		warnings := strings.Join(parsed.warnings, " | ")
+		for _, want := range []string{
+			"skipped 2 malformed row(s) in SIAP_TIPOCENTRO.txt",
+			"skipped 1 malformed row(s) in SIAP_MOD_GESTIONES.txt",
+			"skipped 1 malformed row(s) in SIAP_ACRED_DOCEN.txt",
+		} {
+			if !strings.Contains(warnings, want) {
+				t.Fatalf("expected warning %q, got: %v", want, parsed.warnings)
+			}
+		}
+	})
+
+	t.Run("parse failure in optional lookup emits warning and keeps centers", func(t *testing.T) {
+		files := baseFiles()
+		files["SIAP_TIPOCENTRO.txt"] = encodeLatin1("\"unterminated")
+		parsed, err := parseAP2026Zip(buildTestZip(t, files))
+		if err != nil {
+			t.Fatalf("parseAP2026Zip: %v", err)
+		}
+		if len(parsed.centers) != 1 {
+			t.Fatalf("expected 1 center despite optional lookup parse error, got %d", len(parsed.centers))
+		}
+		warnings := strings.Join(parsed.warnings, " | ")
+		if !strings.Contains(warnings, "failed to parse optional SIAP_TIPOCENTRO.txt") {
+			t.Fatalf("expected optional lookup parse failure warning, got: %v", parsed.warnings)
+		}
+	})
+}
+
+func TestCNHFunctionalStructureHeaderValidation(t *testing.T) {
+	validHeader := "CCN\tCODCNH\tNombre Centro\tCód. Provincia\tProvincia\tCód. CCAA\tCCAA\tAD\tCod Concierto\tConcierto\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tEs Comlejo\tALTA\tTAC\tRMN\tGAM\tHEM\tASD\tLIT\tBCO\tALI\tSPECT\tPET\tMAMO\tDO\tDIAL"
+	row := "1531000730\t310121\tHospital\t31\tNavarra\t15\tNavarra\tS\t01\tSin concierto\tN\t\t\tN\tN\t2\t1\t0\t0\t0\t0\t0\t0\t0\t0\t1\t1\t12"
+	makeEF := func(header string) []byte {
+		return encodeLatin1(header + "\r\n" + row + "\r\n")
+	}
+
+	t.Run("valid header accepted", func(t *testing.T) {
+		m, _, err := parseCNHFunctionalStructure(makeEF(validHeader))
+		if err != nil || len(m) != 1 {
+			t.Fatalf("expected valid header to parse, got len=%d err=%v", len(m), err)
+		}
+	})
+
+	t.Run("reordered equipment headers rejected with column mismatch", func(t *testing.T) {
+		cols := strings.Split(validHeader, "\t")
+		cols[15], cols[16] = cols[16], cols[15]
+		_, _, err := parseCNHFunctionalStructure(makeEF(strings.Join(cols, "\t")))
+		if err == nil || !strings.Contains(err.Error(), "header mismatch") {
+			t.Fatalf("expected header mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("renamed late header rejected", func(t *testing.T) {
+		bad := strings.Replace(validHeader, "Es Comlejo", "Es Complejo", 1)
+		_, _, err := parseCNHFunctionalStructure(makeEF(bad))
+		if err == nil || !strings.Contains(err.Error(), "header mismatch") {
+			t.Fatalf("expected header mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("pipeline surfaces invalid EF as warning without mislabeling", func(t *testing.T) {
+		cols := strings.Split(validHeader, "\t")
+		cols[15], cols[16] = cols[16], cols[15]
+		badEF := string(encodeLatin1(strings.Join(cols, "\t") + "\r\n" + row + "\r\n"))
+		dir := strings.Join([]string{
+			"CCN\tCODCNH\tNombre Centro\tDirección\tTeléfono\tCód. Municipio\tMunicipio\tCód. Provincia\tProvincia\tCód. CCAA\tCCAA\tCódigo Postal\tCAMAS\tCód. Clase de Centro\tClase de Centro\tCód. Dep. Funcional\tDependencia Funcional\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tALTA\tEmail",
+			"1531000730\t310121\tHospital\tCalle 1\t848435000\t310977\tEstella\t31\tNavarra\t15\tNavarra\t31200\t108\tC11\tHospitales Generales\t2\tServicios Autonómicos\tN\t\t\tN\tx@example.es",
+		}, "\r\n") + "\r\n"
+		zb := buildTestZip(t, map[string][]byte{
+			"DIRECTORIO DE CENTROS.txt": encodeLatin1(dir),
+			"ESTRUCTURA FUNCIONAL.txt":  encodeLatin1(badEF),
+		})
+		parsed, err := parseCNH2024Zip(zb)
+		if err != nil {
+			t.Fatalf("parseCNH2024Zip: %v", err)
+		}
+		if len(parsed.hospitals) != 1 || parsed.hospitals[0].FunctionalStructure != nil {
+			t.Fatalf("mislabeled functional structure must not attach, got %+v", parsed.hospitals[0].FunctionalStructure)
+		}
+		if !strings.Contains(strings.Join(parsed.warnings, " | "), "optional ESTRUCTURA FUNCIONAL.txt could not be parsed") {
+			t.Fatalf("expected EF parse warning, got %v", parsed.warnings)
+		}
+	})
+}
+
+func TestPermanentTLSAndInvalidGzipAreNonRetryable(t *testing.T) {
+	t.Run("permanent TLS verification error does not retry", func(t *testing.T) {
+		var conns atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("handler must not be reached on untrusted TLS certificate")
+		}))
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				conns.Add(1)
+			}
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		c := NewClient(
+			WithBaseURL(srv.URL),
+			WithRetryDelay(0),
+			WithCacheTTL(0),
+			WithSleepFunc(func(context.Context, time.Duration) error {
+				t.Error("permanent TLS error must not sleep/retry")
+				return nil
+			}),
+		)
+		_, err := c.SearchHospitals(context.Background(), HospitalSearchFilter{Limit: 5})
+		if err == nil || !strings.Contains(err.Error(), "TLS verification failed") {
+			t.Fatalf("expected TLS verification error, got %v", err)
+		}
+		if conns.Load() != 1 {
+			t.Fatalf("permanent TLS error must make exactly 1 connection, got %d", conns.Load())
+		}
+	})
+
+	t.Run("invalid gzip response body does not retry", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("this is not a valid gzip stream"))
+		}))
+		defer srv.Close()
+
+		c := NewClient(
+			WithBaseURL(srv.URL),
+			WithRetryDelay(0),
+			WithCacheTTL(0),
+			WithSleepFunc(func(context.Context, time.Duration) error {
+				t.Error("invalid gzip body must not sleep/retry")
+				return nil
+			}),
+		)
+		_, err := c.SearchHospitals(context.Background(), HospitalSearchFilter{Limit: 5})
+		if err == nil {
+			t.Fatal("expected gzip decompression error, got nil")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("invalid gzip body must not retry; hits=%d", hits.Load())
+		}
+	})
 }

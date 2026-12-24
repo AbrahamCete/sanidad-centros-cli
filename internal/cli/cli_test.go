@@ -179,8 +179,10 @@ func TestCLICommandsJSONAndHuman(t *testing.T) {
 			{"help", "nonexistent"},
 			{"help", "hospitals", "extra"},
 			{"hospitals", "--limit", "10", "--limit", "20"},
+			{"primary", "--teaching", "--teaching"},
 			{"hospitals", "--query", "   "},
 			{"hospitals", "--query", "---"},
+			{"hospitals", "--query", "•••"},
 			{"hospitals", "--limit", "-5"},
 			{"hospitals", "--human=maybe"},
 			{"hospitals", "--bogus", "1"},
@@ -199,6 +201,19 @@ func TestCLICommandsJSONAndHuman(t *testing.T) {
 				t.Fatalf("args=%v: expected validation_error envelope, got %q", args, errOut)
 			}
 		}
+		// Repeated bool flags are rejected even when --human switches error rendering to text.
+		for _, args := range [][]string{
+			{"hospitals", "--human", "--human"},
+			{"hospitals", "--human=true", "--human=false"},
+		} {
+			code, _, errOut := run(args...)
+			if code != ExitValidation {
+				t.Fatalf("args=%v: expected exit 2, got %d (stderr=%q)", args, code, errOut)
+			}
+			if !strings.Contains(errOut, "must not be repeated") {
+				t.Fatalf("args=%v: expected repeat rejection message, got %q", args, errOut)
+			}
+		}
 	})
 
 	t.Run("stdout write failure returns exit 1 with stderr error", func(t *testing.T) {
@@ -207,6 +222,60 @@ func TestCLICommandsJSONAndHuman(t *testing.T) {
 		code := app.Run(context.Background(), []string{"version"})
 		if code != ExitUpstream || !strings.Contains(stderr.String(), `"error"`) {
 			t.Fatalf("expected exit 1 with error envelope, got code=%d stderr=%q", code, stderr.String())
+		}
+	})
+}
+
+func TestCLIC1AndBiDiWireEscaping(t *testing.T) {
+	cnhZip := buildCLITestZip(t, map[string]string{
+		"DIRECTORIO DE CENTROS.txt": strings.Join([]string{
+			"CCN\tCODCNH\tNombre Centro\tDirección\tTeléfono\tCód. Municipio\tMunicipio\tCód. Provincia\tProvincia\tCód. CCAA\tCCAA\tCódigo Postal\tCAMAS\tCód. Clase de Centro\tClase de Centro\tCód. Dep. Funcional\tDependencia Funcional\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tALTA\tEmail",
+			"1531000730\t310121\tHospital \u0085\u009b Orcoyen\tCalle 1\t848435000\t310977\tEstella\t31\tNavarra\t15\tNavarra\t31200\t108\tC11\tHospitales Generales\t2\tServicios Autonómicos\tN\t\t\tN\tx@example.es",
+		}, "\r\n") + "\r\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == sanidad.PathCNH2024 {
+			_, _ = w.Write(cnhZip)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0))
+	run := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		app := &App{Version: "1.2.3", Client: client, Stdout: &stdout, Stderr: &stderr}
+		code := app.Run(context.Background(), args)
+		return code, stdout.String(), stderr.String()
+	}
+
+	t.Run("JSON wire escapes C1 controls as valid JSON", func(t *testing.T) {
+		code, out, errOut := run("hospitals", "--ccaa", "15")
+		if code != ExitOK {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if strings.ContainsRune(out, '\u0085') || strings.ContainsRune(out, '\u009b') {
+			t.Fatalf("raw C1 control leaked on JSON wire: %q", out)
+		}
+		if !strings.Contains(out, `\u0085`) || !strings.Contains(out, `\u009b`) {
+			t.Fatalf("expected C1 controls escaped as \\u00xx on JSON wire: %q", out)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+			t.Fatalf("escaped JSON wire output is not valid JSON: %v", err)
+		}
+	})
+
+	t.Run("human output strips C1 controls", func(t *testing.T) {
+		code, out, errOut := run("hospitals", "--ccaa", "15", "--human")
+		if code != ExitOK {
+			t.Fatalf("code=%d stderr=%q", code, errOut)
+		}
+		if strings.ContainsRune(out, '\u0085') || strings.ContainsRune(out, '\u009b') {
+			t.Fatalf("raw C1 control leaked into --human output: %q", out)
+		}
+		if !strings.Contains(out, "Hospital") || !strings.Contains(out, "Orcoyen") {
+			t.Fatalf("expected sanitized hospital name in --human output: %q", out)
 		}
 	})
 }

@@ -601,6 +601,11 @@ func parseRetryAfterStrictly(headers []string, now time.Time, fallback time.Dura
 		return 0, false, RedactSensitive(headers[0])
 	}
 	if secs, err := ParseStrictBase10Int(raw); err == nil {
+		// Reject before converting to time.Duration: secs * time.Second can overflow int64
+		// and wrap to a small or negative duration that would fail open.
+		if secs > maxRetryAfterSecs {
+			return 0, false, raw
+		}
 		d := time.Duration(secs) * time.Second
 		if d > maxRetryAfterDelay {
 			return 0, false, raw

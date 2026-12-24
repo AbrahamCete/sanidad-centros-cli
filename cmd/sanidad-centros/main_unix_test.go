@@ -5,6 +5,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,13 +22,12 @@ import (
 func buildLargeCNHZip(t *testing.T) []byte {
 	t.Helper()
 	var sb strings.Builder
-	sb.WriteString("CCN\tCODCNH\tNombre Centro\tDirección\tTeléfono\tCód. Municipio\tMunicipio\tCód. Provincia\tProvincia\tCód. CCAA\tCCAA\tCódigo Postal\tCAMAS\tCód. Clase de Centro\tClase de Centro\tCód. Dep. Funcional\tDependencia Funcional\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tALTA\tEmail\r\n")
+	// Write the CNH header in ISO-8859-1 (Latin-1), matching real sanidad.gob.es snapshots.
+	sb.WriteString("CCN\tCODCNH\tNombre Centro\tDirecci\xf3n\tTel\xe9fono\tC\xf3d. Municipio\tMunicipio\tC\xf3d. Provincia\tProvincia\tC\xf3d. CCAA\tCCAA\tC\xf3digo Postal\tCAMAS\tC\xf3d. Clase de Centro\tClase de Centro\tC\xf3d. Dep. Funcional\tDependencia Funcional\tForma parte Complejo\tCODIDCOM\tNombre del Complejo\tALTA\tEmail\r\n")
 	longAddr := strings.Repeat("Avenida Hospital Universitario de Espana ", 12)
 	for i := 1; i <= 300; i++ {
 		sb.WriteString("1531000730\t")
-		sb.WriteString(strings.Repeat("1", 1))
-		sb.WriteString(time.Now().Format("05"))
-		sb.WriteString(strings.Repeat("0", 3))
+		sb.WriteString(fmt.Sprintf("10%04d", i))
 		sb.WriteString("\tHospital Test ")
 		sb.WriteString(longAddr)
 		sb.WriteString("\t")
@@ -97,6 +97,24 @@ func TestMainSIGPIPEExitsOneAndSIGTERMUnblocksStalledPipes(t *testing.T) {
 		}
 		defer pr.Close()
 
+		// Pre-fill the stdout pipe buffer so the very first write from the child deterministically stalls.
+		fd := int(pw.Fd())
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			_ = pw.Close()
+			t.Fatalf("SetNonblock: %v", err)
+		}
+		chunk := bytes.Repeat([]byte("Y"), 4096)
+		for {
+			_, werr := syscall.Write(fd, chunk)
+			if werr != nil {
+				break
+			}
+		}
+		if err := syscall.SetNonblock(fd, false); err != nil {
+			_ = pw.Close()
+			t.Fatalf("SetNonblock(false): %v", err)
+		}
+
 		cmd := exec.Command(bin, "hospitals", "--limit", "0")
 		cmd.Env = append(os.Environ(), "SANIDAD_CENTROS_BASE_URL="+srv.URL)
 		cmd.Stdout = pw
@@ -108,16 +126,18 @@ func TestMainSIGPIPEExitsOneAndSIGTERMUnblocksStalledPipes(t *testing.T) {
 		}
 		_ = pw.Close()
 
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+
 		select {
 		case <-served:
+		case earlyErr := <-done:
+			t.Fatalf("process exited before fetching ZIP: err=%v stderr=%s", earlyErr, stderr.String())
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
 			t.Fatal("child never fetched ZIP payload from loopback server")
 		}
 		time.Sleep(100 * time.Millisecond)
-
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
 
 		select {
 		case earlyErr := <-done:

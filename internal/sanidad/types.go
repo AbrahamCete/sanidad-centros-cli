@@ -369,8 +369,10 @@ func StripControlAndBiDi(s string) string {
 }
 
 var (
-	reURL    = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-	reBearer = regexp.MustCompile(`(?i)\b(bearer|token|apikey|api_key|password|secret|authorization)\s*[:=]\s*[^\s,;]+`)
+	reURL        = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+	reAuth       = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*[^\r\n,;]+`)
+	reBareBearer = regexp.MustCompile(`(?i)\bbearer\s+[^\s,;]+`)
+	reBearer     = regexp.MustCompile(`(?i)\b(bearer|token|apikey|api_key|password|secret)\s*[:=]\s*[^\s,;]+`)
 )
 
 // RedactSensitive strips control/BiDi runes first so injected formatting cannot split patterns,
@@ -378,6 +380,8 @@ var (
 func RedactSensitive(s string) string {
 	clean := StripControlAndBiDi(s)
 	clean = reURL.ReplaceAllString(clean, "[redacted-url]")
+	clean = reAuth.ReplaceAllString(clean, "Authorization=[redacted]")
+	clean = reBareBearer.ReplaceAllString(clean, "Bearer=[redacted]")
 	clean = reBearer.ReplaceAllString(clean, "$1=[redacted]")
 	return strings.TrimSpace(clean)
 }
