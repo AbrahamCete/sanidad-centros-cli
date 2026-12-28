@@ -30,20 +30,6 @@ func validateOptionalFilter(name, raw string) (string, error) {
 	return ValidateFilterText(name, raw)
 }
 
-func matchesCodeOrName(filter, code, name string) bool {
-	if filter == "" {
-		return true
-	}
-	if _, err := ParseStrictBase10Int(filter); err == nil {
-		return normalizeTwoDigitCode(filter) == normalizeTwoDigitCode(code) || strings.TrimLeft(filter, "0") == strings.TrimLeft(code, "0")
-	}
-	nf := FoldSearch(filter)
-	if strings.EqualFold(strings.TrimSpace(filter), strings.TrimSpace(code)) {
-		return true
-	}
-	return strings.Contains(FoldSearch(name), nf)
-}
-
 func matchesExactCodeOrName(filter, code, name string) bool {
 	if filter == "" {
 		return true
@@ -101,14 +87,15 @@ func (c *Client) ListDatasets() *DatasetsResult {
 			Description:  "Official directory of hospitals in Spain with bed counts, center class, functional dependency, complex membership, and high-technology equipment.",
 		},
 		{
-			ID:           "cnh_metadata_2024",
-			Name:         "National Hospital Catalog Lookup Metadata",
-			SnapshotYear: SnapshotYearCNH,
-			URL:          base + PathCNHMetadata2024,
-			Encoding:     "ISO-8859-1",
-			Format:       "ZIP + TSV (headed)",
-			Members:      []string{"CCAA.txt", "PROVINCIAS.txt", "MUNICIPIOS.txt", "CLASE DE CENTRO.txt", "ALTAS DE HOSPITALES.txt", "BAJAS DE CENTROS.txt"},
-			Description:  "Reference lookup tables and annual hospital additions/removals accompanying CNH 2024.",
+			ID:            "cnh_metadata_2024",
+			Name:          "National Hospital Catalog Lookup Metadata",
+			SnapshotYear:  SnapshotYearCNH,
+			URL:           base + PathCNHMetadata2024,
+			Encoding:      "ISO-8859-1",
+			Format:        "ZIP + TSV (headed)",
+			Members:       []string{"CCAA.txt", "PROVINCIAS.txt", "MUNICIPIOS.txt", "CLASE DE CENTRO.txt", "ALTAS DE HOSPITALES.txt", "BAJAS DE CENTROS.txt"},
+			Description:   "Reference documentation accompanying CNH 2024: lookup tables and annual hospital additions/removals. Listed for completeness; it is not queried by any command.",
+			ReferenceOnly: true,
 		},
 		{
 			ID:           "siap_ap_2026",
@@ -142,15 +129,7 @@ func (c *Client) ListDatasets() *DatasetsResult {
 
 // SearchHospitals queries CNH 2024 hospitals with pre-I/O filter validation.
 func (c *Client) SearchHospitals(ctx context.Context, f HospitalSearchFilter) (*HospitalsResult, error) {
-	ccaa, err := validateOptionalFilter("ccaa", f.CCAA)
-	if err != nil {
-		return nil, err
-	}
-	province, err := validateOptionalFilter("province", f.Province)
-	if err != nil {
-		return nil, err
-	}
-	municipality, err := validateOptionalFilter("municipality", f.Municipality)
+	place, err := newPlaceFilter(f.CCAA, f.Province, f.Municipality, false)
 	if err != nil {
 		return nil, err
 	}
@@ -191,14 +170,17 @@ func (c *Client) SearchHospitals(ctx context.Context, f HospitalSearchFilter) (*
 	matched := make([]Hospital, 0, len(parsed.hospitals))
 	excludedMissingBeds := 0
 
+	catalog := make([]municipalityLabel, 0, len(parsed.hospitals))
 	for _, h := range parsed.hospitals {
-		if !matchesCodeOrName(ccaa, h.CCAACode, h.CCAA) {
-			continue
-		}
-		if !matchesCodeOrName(province, h.ProvinceCode, h.Province) {
-			continue
-		}
-		if municipality != "" && !matchesExactCodeOrName(municipality, h.MunicipalityCode, h.Municipality) {
+		catalog = append(catalog, municipalityLabel{ine: h.MunicipalityINECode, name: h.Municipality})
+	}
+	// CNH lists only municipalities with a hospital, so an absent one is not an error.
+	if err := place.resolveMunicipality(catalog, false, nil); err != nil {
+		return nil, err
+	}
+
+	for _, h := range parsed.hospitals {
+		if !place.matches(h.CCAACode, h.ProvinceCode, h.MunicipalityINECode, "") {
 			continue
 		}
 		if !matchesExactCodeOrName(class, h.ClassCode, h.Class) {
@@ -229,6 +211,8 @@ func (c *Client) SearchHospitals(ctx context.Context, f HospitalSearchFilter) (*
 		warnings = append(warnings, fmt.Sprintf("excluded %d hospital(s) with missing or unparseable bed counts when applying min-beds filter", excludedMissingBeds))
 	}
 
+	placeWarnings, notes := place.report()
+	warnings = append(warnings, placeWarnings...)
 	page := paginateSlice(matched, limit, offset)
 	return &HospitalsResult{
 		Dataset:          "CNH_2024",
@@ -245,6 +229,7 @@ func (c *Client) SearchHospitals(ctx context.Context, f HospitalSearchFilter) (*
 		Limit:            limit,
 		Offset:           offset,
 		Warnings:         warnings,
+		Notes:            notes,
 		Hospitals:        page,
 	}, nil
 }
@@ -275,6 +260,12 @@ func (c *Client) GetHospital(ctx context.Context, rawCODCNH string) (*HospitalDe
 		return nil, &NotFoundError{Message: fmt.Sprintf("hospital with CODCNH %q not found in CNH 2024", codcnh)}
 	}
 
+	hospital := parsed.hospitals[idx]
+	warnings := append([]string(nil), parsed.warnings...)
+	if parsed.unmatchedStructure[hospital.ComplexCode] {
+		warnings = append(warnings, fmt.Sprintf("unmatched_functional_structure_rows: %d row(s) of ESTRUCTURA FUNCIONAL.txt describe a hospital complex instead of one hospital and are not shown; one of them holds the structure and equipment of complex %s (%s), which includes this hospital", len(parsed.unmatchedStructure), hospital.ComplexCode, hospital.ComplexName))
+	}
+
 	return &HospitalDetailResult{
 		Dataset:          "CNH_2024",
 		SnapshotYear:     SnapshotYearCNH,
@@ -284,32 +275,14 @@ func (c *Client) GetHospital(ctx context.Context, rawCODCNH string) (*HospitalDe
 		LoopbackOverride: c.loopbackOnly,
 		FetchedAt:        fetchedAt.UTC().Format(time.RFC3339),
 		Cached:           cached,
-		Warnings:         append([]string(nil), parsed.warnings...),
-		Hospital:         parsed.hospitals[idx],
+		Warnings:         warnings,
+		Hospital:         hospital,
 	}, nil
-}
-
-func checkSIAPMelillaNote(ccaa string) []string {
-	if ccaa == "" {
-		return nil
-	}
-	if n, err := ParseStrictBase10Int(ccaa); err == nil && n == 19 {
-		return []string{"SIAP catalogs group Ceuta and Melilla under CCAA code 18 (CEUTA y MELILLA (INGESA)); filter by --province 51 (Ceuta) or --province 52 (Melilla) to separate them."}
-	}
-	return nil
 }
 
 // SearchPrimaryCare queries SIAP Primary Care Centers 2026.
 func (c *Client) SearchPrimaryCare(ctx context.Context, f PrimaryCareFilter) (*PrimaryCareResult, error) {
-	ccaa, err := validateOptionalFilter("ccaa", f.CCAA)
-	if err != nil {
-		return nil, err
-	}
-	province, err := validateOptionalFilter("province", f.Province)
-	if err != nil {
-		return nil, err
-	}
-	municipality, err := validateOptionalFilter("municipality", f.Municipality)
+	place, err := newPlaceFilter(f.CCAA, f.Province, f.Municipality, true)
 	if err != nil {
 		return nil, err
 	}
@@ -351,16 +324,16 @@ func (c *Client) SearchPrimaryCare(ctx context.Context, f PrimaryCareFilter) (*P
 	matched := make([]PrimaryCareCenter, 0, 64)
 	excludedUnknownTeaching := 0
 
+	localities := make([]string, 0, len(parsed.centers))
 	for _, center := range parsed.centers {
-		if !matchesCodeOrName(ccaa, center.CCAACode, center.CCAA) {
-			continue
-		}
-		if !matchesCodeOrName(province, center.ProvinceCode, center.Province) {
-			continue
-		}
-		if municipality != "" &&
-			!matchesExactCodeOrName(municipality, center.MunicipalityCode, center.Municipality) &&
-			!strings.Contains(FoldSearch(center.Locality), FoldSearch(municipality)) {
+		localities = append(localities, center.Locality)
+	}
+	if err := place.resolveMunicipality(parsed.munis, true, localities); err != nil {
+		return nil, err
+	}
+
+	for _, center := range parsed.centers {
+		if !place.matches(center.CCAACode, center.ProvinceCode, center.MunicipalityINECode, center.Locality) {
 			continue
 		}
 		if !matchesExactCodeOrName(area, center.HealthAreaCode, center.HealthArea) {
@@ -391,6 +364,8 @@ func (c *Client) SearchPrimaryCare(ctx context.Context, f PrimaryCareFilter) (*P
 		warnings = append(warnings, fmt.Sprintf("excluded %d primary care center(s) with missing teaching accreditation flag", excludedUnknownTeaching))
 	}
 
+	placeWarnings, notes := place.report()
+	warnings = append(warnings, placeWarnings...)
 	page := paginateSlice(matched, limit, offset)
 	return &PrimaryCareResult{
 		Dataset:          "SIAP_AP_2026",
@@ -407,18 +382,14 @@ func (c *Client) SearchPrimaryCare(ctx context.Context, f PrimaryCareFilter) (*P
 		Limit:            limit,
 		Offset:           offset,
 		Warnings:         warnings,
-		Notes:            checkSIAPMelillaNote(ccaa),
+		Notes:            notes,
 		Centers:          page,
 	}, nil
 }
 
 // ListHealthZones queries SIAP Basic Health Zones 2026.
 func (c *Client) ListHealthZones(ctx context.Context, f HealthZonesFilter) (*HealthZonesResult, error) {
-	ccaa, err := validateOptionalFilter("ccaa", f.CCAA)
-	if err != nil {
-		return nil, err
-	}
-	province, err := validateOptionalFilter("province", f.Province)
+	place, err := newPlaceFilter(f.CCAA, f.Province, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -448,12 +419,10 @@ func (c *Client) ListHealthZones(ctx context.Context, f HealthZonesFilter) (*Hea
 		return nil, err
 	}
 
+	warnings := append([]string(nil), parsed.warnings...)
 	matched := make([]HealthZone, 0, 64)
 	for _, z := range parsed.zones {
-		if !matchesCodeOrName(ccaa, z.CCAACode, z.CCAA) {
-			continue
-		}
-		if !matchesCodeOrName(province, z.ProvinceCode, z.Province) {
+		if !place.matches(z.CCAACode, z.ProvinceCode, "", "") {
 			continue
 		}
 		if !matchesExactCodeOrName(area, z.HealthAreaCode, z.HealthArea) {
@@ -465,6 +434,8 @@ func (c *Client) ListHealthZones(ctx context.Context, f HealthZonesFilter) (*Hea
 		matched = append(matched, z)
 	}
 
+	placeWarnings, notes := place.report()
+	warnings = append(warnings, placeWarnings...)
 	page := paginateSlice(matched, limit, offset)
 	return &HealthZonesResult{
 		Dataset:          "SIAP_AP_2026",
@@ -480,23 +451,15 @@ func (c *Client) ListHealthZones(ctx context.Context, f HealthZonesFilter) (*Hea
 		Count:            len(page),
 		Limit:            limit,
 		Offset:           offset,
-		Warnings:         append([]string(nil), parsed.warnings...),
-		Notes:            checkSIAPMelillaNote(ccaa),
+		Warnings:         warnings,
+		Notes:            notes,
 		Zones:            page,
 	}, nil
 }
 
 // SearchEmergencyCare queries DUE 2025 out-of-hospital emergency care devices.
 func (c *Client) SearchEmergencyCare(ctx context.Context, f EmergencyDevicesFilter) (*EmergencyDevicesResult, error) {
-	ccaa, err := validateOptionalFilter("ccaa", f.CCAA)
-	if err != nil {
-		return nil, err
-	}
-	province, err := validateOptionalFilter("province", f.Province)
-	if err != nil {
-		return nil, err
-	}
-	municipality, err := validateOptionalFilter("municipality", f.Municipality)
+	place, err := newPlaceFilter(f.CCAA, f.Province, f.Municipality, true)
 	if err != nil {
 		return nil, err
 	}
@@ -526,17 +489,18 @@ func (c *Client) SearchEmergencyCare(ctx context.Context, f EmergencyDevicesFilt
 		return nil, err
 	}
 
+	warnings := append([]string(nil), parsed.warnings...)
 	matched := make([]EmergencyDevice, 0, 64)
+	localities := make([]string, 0, len(parsed.devices))
 	for _, d := range parsed.devices {
-		if !matchesCodeOrName(ccaa, d.CCAACode, d.CCAA) {
-			continue
-		}
-		if !matchesCodeOrName(province, d.ProvinceCode, d.Province) {
-			continue
-		}
-		if municipality != "" &&
-			!matchesExactCodeOrName(municipality, d.MunicipalityCode, d.Municipality) &&
-			!strings.Contains(FoldSearch(d.Locality), FoldSearch(municipality)) {
+		localities = append(localities, d.Locality)
+	}
+	if err := place.resolveMunicipality(parsed.munis, true, localities); err != nil {
+		return nil, err
+	}
+
+	for _, d := range parsed.devices {
+		if !place.matches(d.CCAACode, d.ProvinceCode, d.MunicipalityINECode, d.Locality) {
 			continue
 		}
 		if devType != "" &&
@@ -550,6 +514,8 @@ func (c *Client) SearchEmergencyCare(ctx context.Context, f EmergencyDevicesFilt
 		matched = append(matched, d)
 	}
 
+	placeWarnings, notes := place.report()
+	warnings = append(warnings, placeWarnings...)
 	page := paginateSlice(matched, limit, offset)
 	return &EmergencyDevicesResult{
 		Dataset:          "DUE_2025",
@@ -565,8 +531,8 @@ func (c *Client) SearchEmergencyCare(ctx context.Context, f EmergencyDevicesFilt
 		Count:            len(page),
 		Limit:            limit,
 		Offset:           offset,
-		Warnings:         append([]string(nil), parsed.warnings...),
-		Notes:            checkSIAPMelillaNote(ccaa),
+		Warnings:         warnings,
+		Notes:            notes,
 		Devices:          page,
 	}, nil
 }

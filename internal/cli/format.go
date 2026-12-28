@@ -310,6 +310,9 @@ func renderDatasetsHuman(ctx context.Context, w io.Writer, res *sanidad.Datasets
 			fallbackDash(d.Name),
 		)
 		fmt.Fprintf(&buf, "  URL: %s\n", sanitizeText(d.URL))
+		if d.ReferenceOnly {
+			fmt.Fprintln(&buf, "  Reference only: not queried by any command.")
+		}
 	}
 	writeSourceFooter(&buf, res.Source, "", res.LoopbackOverride)
 	return writeContext(ctx, w, buf.Bytes())

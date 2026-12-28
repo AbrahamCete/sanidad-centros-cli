@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -651,6 +652,51 @@ func TestMCPPreIOValidationZeroUpstreamHits(t *testing.T) {
 	if hits.Load() != 0 {
 		t.Fatalf("pre-I/O validation must make 0 upstream hits, got %d", hits.Load())
 	}
+}
+
+func TestMCPUnknownPlacesAreInvalidParams(t *testing.T) {
+	var hits atomic.Int32
+	srv := startMockMCPServer(t, 0, &hits)
+	defer srv.Close()
+	client := sanidad.NewClient(sanidad.WithBaseURL(srv.URL), sanidad.WithRetryDelay(0))
+
+	lines := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+	}
+	calls := []struct{ tool, args string }{
+		{"sanidad_search_hospitals", `{"province":"Atlantis"}`},
+		{"sanidad_search_hospitals", `{"municipality":"2807"}`},
+		{"sanidad_search_primary_care", `{"ccaa":"Atlantis"}`},
+		{"sanidad_list_health_zones", `{"province":"53"}`},
+		{"sanidad_search_emergency_care", `{"ccaa":"20"}`},
+	}
+	for i, c := range calls {
+		lines = append(lines, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, i+2, c.tool, c.args))
+	}
+	check := func(lines []string) {
+		t.Helper()
+		resps, rawOut, err := runBatch(t, client, lines)
+		if err != nil || len(resps) != len(lines)-1 {
+			t.Fatalf("err=%v responses=%d: %s", err, len(resps), rawOut)
+		}
+		for _, r := range resps {
+			if r["id"] == float64(1) {
+				continue
+			}
+			rpcErr, ok := r["error"].(map[string]any)
+			if !ok || rpcErr["code"] != float64(-32602) {
+				t.Errorf("want -32602, got %v", r)
+			}
+		}
+	}
+	check(lines)
+	if hits.Load() != 0 {
+		t.Errorf("place validation made %d upstream requests, want 0", hits.Load())
+	}
+	check(append(lines[:2:2],
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sanidad_search_primary_care","arguments":{"municipality":"Atlantis"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sanidad_search_emergency_care","arguments":{"municipality":"Atlantis"}}}`))
 }
 
 func TestMCPSmallFrameFallback(t *testing.T) {

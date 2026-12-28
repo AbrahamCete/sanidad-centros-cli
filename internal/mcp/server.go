@@ -1789,9 +1789,9 @@ func listTools() []toolDefinition {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..19) or name"},
-					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name"},
-					"municipality": map[string]any{"type": "string", "description": "Municipality code or name"},
+					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..19) or name, in any official language (e.g. Euskadi, Catalunya, Comunidad de Madrid); unknown names are an error"},
+					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name, in any official language (e.g. A Coruña, Vizcaya, Bizkaia); unknown names are an error"},
+					"municipality": map[string]any{"type": "string", "description": "Full municipality name (e.g. El Ejido, Donostia), 5-digit INE code (28079), or 6-digit Ministry code (280796)"},
 					"class":        map[string]any{"type": "string", "description": "Hospital class code (e.g. C11) or description"},
 					"dependency":   map[string]any{"type": "string", "description": "Functional dependency code or name (e.g. Privados)"},
 					"min_beds":     map[string]any{"type": "integer", "minimum": 0, "description": "Minimum bed count (rows with missing bed count are excluded with warning)"},
@@ -1822,9 +1822,9 @@ func listTools() []toolDefinition {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..18) or name"},
-					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name"},
-					"municipality": map[string]any{"type": "string", "description": "Municipality code, name, or locality"},
+					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..19) or name, in any official language (e.g. Euskadi, Catalunya, Comunidad de Madrid); unknown names are an error. SIAP code 18 groups Ceuta and Melilla; use either name to separate them"},
+					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name, in any official language (e.g. A Coruña, Vizcaya, Bizkaia); unknown names are an error"},
+					"municipality": map[string]any{"type": "string", "description": "Full municipality name (e.g. El Ejido, Donostia), 5-digit INE code (28079), or 6-digit Ministry code (280796). Falls back to an exact locality name, with a warning"},
 					"area":         map[string]any{"type": "string", "description": "Health area code or name"},
 					"zone":         map[string]any{"type": "string", "description": "Basic health zone code or name"},
 					"type":         map[string]any{"type": "string", "description": "Center type code or name (1=Centro Salud, 2=Consultorio Local)"},
@@ -1843,8 +1843,8 @@ func listTools() []toolDefinition {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"ccaa":     map[string]any{"type": "string", "description": "Autonomous Community code (01..18) or name"},
-					"province": map[string]any{"type": "string", "description": "Province code (01..52) or name"},
+					"ccaa":     map[string]any{"type": "string", "description": "Autonomous Community code (01..19) or name, in any official language (e.g. Euskadi, Catalunya, Comunidad de Madrid); unknown names are an error. SIAP code 18 groups Ceuta and Melilla; use either name to separate them"},
+					"province": map[string]any{"type": "string", "description": "Province code (01..52) or name, in any official language (e.g. A Coruña, Vizcaya, Bizkaia); unknown names are an error"},
 					"area":     map[string]any{"type": "string", "description": "Health area code or name"},
 					"query":    map[string]any{"type": "string", "description": "Accent/case-insensitive search text across zone, health area, province, CCAA"},
 					"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxMCPToolLimit, "default": defaultMCPToolLimit, "description": "Maximum results to return (1..200, default 25)"},
@@ -1860,9 +1860,9 @@ func listTools() []toolDefinition {
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..18) or name"},
-					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name"},
-					"municipality": map[string]any{"type": "string", "description": "Municipality code, name, or locality"},
+					"ccaa":         map[string]any{"type": "string", "description": "Autonomous Community code (01..19) or name, in any official language (e.g. Euskadi, Catalunya, Comunidad de Madrid); unknown names are an error. SIAP code 18 groups Ceuta and Melilla; use either name to separate them"},
+					"province":     map[string]any{"type": "string", "description": "Province code (01..52) or name, in any official language (e.g. A Coruña, Vizcaya, Bizkaia); unknown names are an error"},
+					"municipality": map[string]any{"type": "string", "description": "Full municipality name (e.g. El Ejido, Donostia), 5-digit INE code (28079), or 6-digit Ministry code (280796). Falls back to an exact locality name, with a warning"},
 					"type":         map[string]any{"type": "string", "description": "Device type or abbreviation (e.g. PAC, SUAP, CAC, SAR, CUAP)"},
 					"query":        map[string]any{"type": "string", "description": "Accent/case-insensitive search text across name, locality, address, schedule, type, ID"},
 					"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": maxMCPToolLimit, "default": defaultMCPToolLimit, "description": "Maximum results to return (1..200, default 25)"},
@@ -1908,6 +1908,9 @@ func toolErrorResponse(id json.RawMessage, err error) rpcResponse {
 	case errors.As(err, &ve):
 		code = "validation_error"
 		msg = sanidad.RedactSensitive(ve.Message)
+		if ve.UnknownPlace {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call arguments: " + capErrorMessage(msg)}}
+		}
 	case errors.As(err, &nf):
 		code = "not_found"
 		statusCode = 404

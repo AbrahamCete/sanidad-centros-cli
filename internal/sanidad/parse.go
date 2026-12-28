@@ -226,6 +226,9 @@ type parsedCNH struct {
 	hospitals []Hospital
 	byCODCNH  map[string]int
 	warnings  []string
+	// unmatchedStructure holds the codes of ESTRUCTURA FUNCIONAL.txt rows without a
+	// hospital row: they describe whole hospital complexes.
+	unmatchedStructure map[string]bool
 }
 
 func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
@@ -294,7 +297,7 @@ func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
 			Name:             name,
 			Address:          strings.TrimSpace(rec[3]),
 			Phone:            strings.TrimSpace(rec[4]),
-			MunicipalityCode: strings.TrimSpace(rec[5]),
+			MunicipalityCode: padMunicipalityCode(rec[5]),
 			Municipality:     strings.TrimSpace(rec[6]),
 			ProvinceCode:     normalizeTwoDigitCode(rec[7]),
 			Province:         strings.TrimSpace(rec[8]),
@@ -312,6 +315,7 @@ func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
 			NewThisYear:      newThisYear,
 			Email:            strings.TrimSpace(rec[21]),
 		}
+		h.MunicipalityINECode = ineMunicipalityCode(h.MunicipalityCode)
 		byCODCNH[codcnh] = len(hospitals)
 		hospitals = append(hospitals, h)
 	}
@@ -329,11 +333,14 @@ func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
 		warnings = append(warnings, fmt.Sprintf("omitted unrecognized boolean flag value on %d hospital field(s)", unparseableFlags))
 	}
 
+	unmatchedStructure := make(map[string]bool)
 	if efRaw, ok := files["ESTRUCTURA FUNCIONAL.txt"]; ok {
 		if efMap, efWarn, efErr := parseCNHFunctionalStructure(efRaw); efErr == nil {
 			for cod, fs := range efMap {
 				if idx, found := byCODCNH[cod]; found {
 					hospitals[idx].FunctionalStructure = fs
+				} else {
+					unmatchedStructure[cod] = true
 				}
 			}
 			warnings = append(warnings, efWarn...)
@@ -346,6 +353,8 @@ func parseCNH2024Zip(zipBytes []byte) (*parsedCNH, error) {
 		hospitals: hospitals,
 		byCODCNH:  byCODCNH,
 		warnings:  warnings,
+
+		unmatchedStructure: unmatchedStructure,
 	}, nil
 }
 
@@ -481,7 +490,7 @@ func parseCNHFunctionalStructure(raw []byte) (map[string]*HospitalFunctionalStru
 type siapGeoLookups struct {
 	ccaaByCode map[string]string       // canonical 2-digit code -> name
 	provByCode map[string]siapProvince // canonical 2-digit code -> info
-	muniByCode map[string]siapMuni     // raw & unpadded muni code -> info
+	muniByCode map[string]siapMuni     // padded 6-digit code -> info
 }
 
 type siapProvince struct {
@@ -559,18 +568,11 @@ func parseSIAPGeoLookups(files map[string][]byte) (*siapGeoLookups, []string, er
 			badMuni++
 			continue
 		}
-		rawCode := strings.TrimSpace(r[0])
-		m := siapMuni{
-			code:     rawCode,
+		code := padMunicipalityCode(r[0])
+		geo.muniByCode[code] = siapMuni{
+			code:     code,
 			provCode: normalizeTwoDigitCode(r[1]),
 			name:     strings.TrimSpace(r[2]),
-		}
-		geo.muniByCode[rawCode] = m
-		unpadded := strings.TrimLeft(rawCode, "0")
-		if unpadded != "" && unpadded != rawCode {
-			if _, exists := geo.muniByCode[unpadded]; !exists {
-				geo.muniByCode[unpadded] = m
-			}
 		}
 	}
 	if len(geo.muniByCode) == 0 {
@@ -583,18 +585,15 @@ func parseSIAPGeoLookups(files map[string][]byte) (*siapGeoLookups, []string, er
 	return geo, warnings, nil
 }
 
-func (g *siapGeoLookups) lookupMunicipality(rawCode string) (siapMuni, bool) {
-	c := strings.TrimSpace(rawCode)
-	if m, ok := g.muniByCode[c]; ok {
-		return m, true
-	}
-	unpadded := strings.TrimLeft(c, "0")
-	if unpadded != "" {
-		if m, ok := g.muniByCode[unpadded]; ok {
-			return m, true
+// municipalityCatalog returns every municipality of the lookup file.
+func (g *siapGeoLookups) municipalityCatalog() []municipalityLabel {
+	out := make([]municipalityLabel, 0, len(g.muniByCode))
+	for code, m := range g.muniByCode {
+		if ine := ineMunicipalityCode(code); ine != "" {
+			out = append(out, municipalityLabel{ine: ine, name: m.name})
 		}
 	}
-	return siapMuni{}, false
+	return out
 }
 
 // --- SIAP Primary Care 2026 Parser ---
@@ -603,6 +602,7 @@ type parsedAP struct {
 	centers  []PrimaryCareCenter
 	zones    []HealthZone
 	warnings []string
+	munis    []municipalityLabel
 }
 
 type siapArea struct {
@@ -748,7 +748,7 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 		areaCode := strings.TrimSpace(r[1])
 		zoneCode := strings.TrimSpace(r[2])
 		typeCode := strings.TrimSpace(r[3])
-		muniCode := strings.TrimSpace(r[10])
+		muniCode := padMunicipalityCode(r[10])
 		modeCode := strings.TrimSpace(r[13])
 
 		teaching, okTeach := parseYesNo(r[9])
@@ -758,7 +758,7 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 
 		area := areasByCode[areaCode]
 		var muniName, provCode, provName, ccaaCode, ccaaName string
-		if m, ok := geo.lookupMunicipality(muniCode); ok {
+		if m, ok := geo.muniByCode[muniCode]; ok {
 			muniName = m.name
 			provCode = m.provCode
 		}
@@ -789,6 +789,7 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 			Address:             strings.TrimSpace(r[6]),
 			Locality:            strings.TrimSpace(r[7]),
 			MunicipalityCode:    muniCode,
+			MunicipalityINECode: ineMunicipalityCode(muniCode),
 			Municipality:        muniName,
 			ProvinceCode:        provCode,
 			Province:            provName,
@@ -848,6 +849,7 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 		centers:  centers,
 		zones:    zones,
 		warnings: warnings,
+		munis:    geo.municipalityCatalog(),
 	}, nil
 }
 
@@ -856,6 +858,7 @@ func parseAP2026Zip(zipBytes []byte) (*parsedAP, error) {
 type parsedDUE struct {
 	devices  []EmergencyDevice
 	warnings []string
+	munis    []municipalityLabel
 }
 
 func parseDUE2025Zip(zipBytes []byte) (*parsedDUE, error) {
@@ -892,9 +895,9 @@ func parseDUE2025Zip(zipBytes []byte) (*parsedDUE, error) {
 			badRows++
 			continue
 		}
-		muniCode := strings.TrimSpace(r[8])
+		muniCode := padMunicipalityCode(r[8])
 		var muniName, provCode, provName, ccaaCode, ccaaName string
-		if m, ok := geo.lookupMunicipality(muniCode); ok {
+		if m, ok := geo.muniByCode[muniCode]; ok {
 			muniName = m.name
 			provCode = m.provCode
 		}
@@ -907,22 +910,23 @@ func parseDUE2025Zip(zipBytes []byte) (*parsedDUE, error) {
 		}
 
 		devices = append(devices, EmergencyDevice{
-			DeviceID:         id,
-			DeviceType:       strings.TrimSpace(r[1]),
-			Name:             name,
-			PostalCode:       strings.TrimSpace(r[3]),
-			Locality:         strings.TrimSpace(r[4]),
-			Phone:            strings.TrimSpace(r[5]),
-			DeviceTypeShort:  strings.TrimSpace(r[6]),
-			Schedule:         strings.TrimSpace(r[7]),
-			MunicipalityCode: muniCode,
-			Municipality:     muniName,
-			ProvinceCode:     provCode,
-			Province:         provName,
-			CCAACode:         ccaaCode,
-			CCAA:             ccaaName,
-			DeviceCategory:   strings.TrimSpace(r[9]),
-			Address:          strings.TrimSpace(r[10]),
+			DeviceID:            id,
+			DeviceType:          strings.TrimSpace(r[1]),
+			Name:                name,
+			PostalCode:          strings.TrimSpace(r[3]),
+			Locality:            strings.TrimSpace(r[4]),
+			Phone:               strings.TrimSpace(r[5]),
+			DeviceTypeShort:     strings.TrimSpace(r[6]),
+			Schedule:            strings.TrimSpace(r[7]),
+			MunicipalityCode:    muniCode,
+			MunicipalityINECode: ineMunicipalityCode(muniCode),
+			Municipality:        muniName,
+			ProvinceCode:        provCode,
+			Province:            provName,
+			CCAACode:            ccaaCode,
+			CCAA:                ccaaName,
+			DeviceCategory:      strings.TrimSpace(r[9]),
+			Address:             strings.TrimSpace(r[10]),
 		})
 	}
 	if len(devices) == 0 {
@@ -935,5 +939,6 @@ func parseDUE2025Zip(zipBytes []byte) (*parsedDUE, error) {
 	return &parsedDUE{
 		devices:  devices,
 		warnings: warnings,
+		munis:    geo.municipalityCatalog(),
 	}, nil
 }

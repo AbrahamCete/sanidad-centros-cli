@@ -607,9 +607,9 @@ func commandUsage(cmd string) (string, bool) {
 Search Spain's National Hospital Catalog (CNH 2024, 848 hospitals).
 
 Flags:
-  --ccaa <code|name>          Filter by Autonomous Community code (01..19) or name
-  --province <code|name>      Filter by province code (01..52) or name
-  --municipality <code|name>  Filter by municipality code or name
+  --ccaa <code|name>          Filter by CCAA code (01..19) or name (e.g., Euskadi, Catalunya)
+  --province <code|name>      Filter by province code (01..52) or name (e.g., "A Coruña", Vizcaya)
+  --municipality <code|name>  Filter by full name, 5-digit INE code (28079), or 6-digit Ministry code (280796)
   --class <code|name>         Filter by hospital class (e.g., C11, Generales)
   --dependency <code|name>    Filter by functional dependency (e.g., Privados)
   --min-beds <N>              Minimum bed count (excludes rows with missing bed counts with warning)
@@ -633,9 +633,10 @@ Flags:
 Search Spain's Primary Care Centers Catalog (SIAP AP 2026, 13,053 centers).
 
 Flags:
-  --ccaa <code|name>          Filter by CCAA code (01..18) or name
-  --province <code|name>      Filter by province code (01..52) or name
-  --municipality <code|name>  Filter by municipality code, name, or locality
+  --ccaa <code|name>          Filter by CCAA code (01..19) or name; code 18 groups Ceuta and Melilla
+  --province <code|name>      Filter by province code (01..52) or name (e.g., "A Coruña", Vizcaya)
+  --municipality <code|name>  Filter by full name, 5-digit INE code (28079), or 6-digit Ministry code
+                              (280796); falls back to an exact locality name with a warning
   --area <code|name>          Filter by health area code or name
   --zone <code|name>          Filter by basic health zone code or name
   --type <code|name>          Filter by center type (1=Centro Salud, 2=Consultorio Local)
@@ -651,8 +652,8 @@ Flags:
 List Basic Health Zones (SIAP AP 2026, 2,769 zones across 222 health areas).
 
 Flags:
-  --ccaa <code|name>          Filter by CCAA code (01..18) or name
-  --province <code|name>      Filter by province code (01..52) or name
+  --ccaa <code|name>          Filter by CCAA code (01..19) or name; code 18 groups Ceuta and Melilla
+  --province <code|name>      Filter by province code (01..52) or name (e.g., "A Coruña", Vizcaya)
   --area <code|name>          Filter by health area code or name
   --query <text>              Accent/case-insensitive search across zone, health area, province, CCAA
   --limit <N>                 Maximum rows to return (default 50, 0 for all up to 15000)
@@ -665,9 +666,10 @@ Flags:
 Search out-of-hospital Emergency Care Devices (DUE 2025, 2,101 devices).
 
 Flags:
-  --ccaa <code|name>          Filter by CCAA code (01..18) or name
-  --province <code|name>      Filter by province code (01..52) or name
-  --municipality <code|name>  Filter by municipality code, name, or locality
+  --ccaa <code|name>          Filter by CCAA code (01..19) or name; code 18 groups Ceuta and Melilla
+  --province <code|name>      Filter by province code (01..52) or name (e.g., "A Coruña", Vizcaya)
+  --municipality <code|name>  Filter by full name, 5-digit INE code (28079), or 6-digit Ministry code
+                              (280796); falls back to an exact locality name with a warning
   --type <text>               Filter by device type (e.g., PAC, SUAP, CAC, SAR, CUAP)
   --query <text>              Accent/case-insensitive search across name, locality, address, schedule, type, ID
   --limit <N>                 Maximum rows to return (default 50, 0 for all up to 15000)

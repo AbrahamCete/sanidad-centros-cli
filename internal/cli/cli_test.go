@@ -191,6 +191,12 @@ func TestCLICommandsJSONAndHuman(t *testing.T) {
 			{"hospital", "abc"},
 			{"primary", "--query", "bad\u202etext"},
 			{"mcp", "--unknown"},
+			{"hospitals", "--province", "Atlantis"},
+			{"hospitals", "--municipality", "2807"},
+			{"primary", "--ccaa", "Atlantis"},
+			{"primary", "--municipality", "Atlantis"},
+			{"zones", "--province", "53"},
+			{"emergency", "--municipality", "Atlantis"},
 		}
 		for _, args := range badCases {
 			code, _, errOut := run(args...)
@@ -213,6 +219,24 @@ func TestCLICommandsJSONAndHuman(t *testing.T) {
 			if !strings.Contains(errOut, "must not be repeated") {
 				t.Fatalf("args=%v: expected repeat rejection message, got %q", args, errOut)
 			}
+		}
+	})
+
+	t.Run("empty place result carries a warning in JSON and human output", func(t *testing.T) {
+		code, out, _ := run("hospitals", "--municipality", "Atlantis")
+		if code != ExitOK || !strings.Contains(out, `"warnings"`) || !strings.Contains(out, "Atlantis") {
+			t.Fatalf("code=%d out=%q", code, out)
+		}
+		code, out, _ = run("hospitals", "--municipality", "Atlantis", "--human")
+		if code != ExitOK || !strings.Contains(out, "Atlantis") {
+			t.Fatalf("code=%d out=%q", code, out)
+		}
+	})
+
+	t.Run("datasets human output marks reference-only files", func(t *testing.T) {
+		code, out, _ := run("datasets", "--human")
+		if code != ExitOK || strings.Count(out, "Reference only") != 1 {
+			t.Fatalf("code=%d out=%q", code, out)
 		}
 	})
 

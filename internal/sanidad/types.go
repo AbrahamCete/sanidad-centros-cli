@@ -36,6 +36,8 @@ const (
 // ValidationError indicates invalid user input, CLI flags, or configuration (exit code 2).
 type ValidationError struct {
 	Message string
+	// UnknownPlace marks a CCAA, province, or municipality filter that names no place.
+	UnknownPlace bool
 }
 
 func (e *ValidationError) Error() string { return e.Message }
@@ -67,6 +69,8 @@ type DatasetInfo struct {
 	Format       string   `json:"format"`
 	Members      []string `json:"members"`
 	Description  string   `json:"description"`
+	// ReferenceOnly marks published documentation that no command reads.
+	ReferenceOnly bool `json:"reference_only,omitempty"`
 }
 
 // DatasetsResult is returned by ListDatasets.
@@ -114,6 +118,7 @@ type Hospital struct {
 	Address             string                       `json:"address,omitempty"`
 	Phone               string                       `json:"phone,omitempty"`
 	MunicipalityCode    string                       `json:"municipality_code,omitempty"`
+	MunicipalityINECode string                       `json:"municipality_ine_code,omitempty"`
 	Municipality        string                       `json:"municipality,omitempty"`
 	ProvinceCode        string                       `json:"province_code,omitempty"`
 	Province            string                       `json:"province,omitempty"`
@@ -194,6 +199,7 @@ type PrimaryCareCenter struct {
 	Address             string `json:"address,omitempty"`
 	Locality            string `json:"locality,omitempty"`
 	MunicipalityCode    string `json:"municipality_code,omitempty"`
+	MunicipalityINECode string `json:"municipality_ine_code,omitempty"`
 	Municipality        string `json:"municipality,omitempty"`
 	ProvinceCode        string `json:"province_code,omitempty"`
 	Province            string `json:"province,omitempty"`
@@ -287,22 +293,23 @@ type HealthZonesResult struct {
 
 // EmergencyDevice represents one emergency care device from DUE 2025 (SIAP_DISP_EXTRAS.txt).
 type EmergencyDevice struct {
-	DeviceID         string `json:"device_id"`
-	Name             string `json:"name"`
-	DeviceType       string `json:"device_type,omitempty"`
-	DeviceTypeShort  string `json:"device_type_short,omitempty"`
-	DeviceCategory   string `json:"device_category,omitempty"`
-	Schedule         string `json:"schedule,omitempty"`
-	Address          string `json:"address,omitempty"`
-	PostalCode       string `json:"postal_code,omitempty"`
-	Locality         string `json:"locality,omitempty"`
-	MunicipalityCode string `json:"municipality_code,omitempty"`
-	Municipality     string `json:"municipality,omitempty"`
-	ProvinceCode     string `json:"province_code,omitempty"`
-	Province         string `json:"province,omitempty"`
-	CCAACode         string `json:"ccaa_code,omitempty"`
-	CCAA             string `json:"ccaa,omitempty"`
-	Phone            string `json:"phone,omitempty"`
+	DeviceID            string `json:"device_id"`
+	Name                string `json:"name"`
+	DeviceType          string `json:"device_type,omitempty"`
+	DeviceTypeShort     string `json:"device_type_short,omitempty"`
+	DeviceCategory      string `json:"device_category,omitempty"`
+	Schedule            string `json:"schedule,omitempty"`
+	Address             string `json:"address,omitempty"`
+	PostalCode          string `json:"postal_code,omitempty"`
+	Locality            string `json:"locality,omitempty"`
+	MunicipalityCode    string `json:"municipality_code,omitempty"`
+	MunicipalityINECode string `json:"municipality_ine_code,omitempty"`
+	Municipality        string `json:"municipality,omitempty"`
+	ProvinceCode        string `json:"province_code,omitempty"`
+	Province            string `json:"province,omitempty"`
+	CCAACode            string `json:"ccaa_code,omitempty"`
+	CCAA                string `json:"ccaa,omitempty"`
+	Phone               string `json:"phone,omitempty"`
 }
 
 // EmergencyDevicesFilter configures emergency care device queries.

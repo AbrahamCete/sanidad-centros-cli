@@ -40,6 +40,8 @@ sanidad-centros hospital 310121 --human
 # Search primary care centers (SIAP AP 2026)
 sanidad-centros primary --municipality Requena --teaching=true
 sanidad-centros primary --ccaa 10 --type 1 --limit 20 --human
+sanidad-centros primary --province "A Coruña" --human
+sanidad-centros primary --municipality 28079
 
 # List basic health zones (SIAP AP 2026)
 sanidad-centros zones --province 04 --human
@@ -54,6 +56,16 @@ sanidad-centros datasets --human
 sanidad-centros version
 sanidad-centros help hospitals
 ```
+
+### Place Filters
+
+`--ccaa`, `--province`, and `--municipality` compare INE codes, never fragments of a name. The same rules apply to the MCP tools.
+
+- **Names**: accents, case, and article position do not matter, and official or common names in any language work: `"A Coruña"` or `"CORUÑA, A"`, `Vizcaya` or `Bizkaia`, `Euskadi`, `"El Ejido"`, `Donostia`. Write the full name: `"Los Barrios"` does not match `Salas de los Barrios`.
+- **Municipality codes**: use the 5-digit INE code (`28079`) or the 6-digit Ministry code (`280796`), which is the INE code plus a check digit. Keep leading zeros: `10014` is Aldeanueva de la Vera (Cáceres), while Alegría-Dulantzi (Álava) is `01001` or `010014`. The primary and emergency files drop that zero; the output restores it in `municipality_code` and adds `municipality_ine_code`.
+- **Unknown places**: an unknown CCAA or province, or a malformed code, is a validation error (exit `2`, MCP `-32602`) raised before any request. An unknown municipality is the same error in `primary` and `emergency`. The hospital catalog lists only municipalities that have a hospital, so `hospitals` returns an empty list with a warning.
+- **Shared names**: when several municipalities have the same name (`Moya`), all are returned with a note that lists their codes.
+- **Localities**: in `primary` and `emergency`, a name that is not a municipality is compared with the full locality name, with a warning.
 
 ### Exit Codes
 
@@ -88,14 +100,15 @@ Exposed read-only tools (all marked `readOnlyHint: true`, `destructiveHint: fals
 All data is fetched directly from Spain's Ministry of Health official microdata repository (`https://www.sanidad.gob.es/estadEstudios/estadisticas/microdatos/`):
 
 - `CatalogoNacionalHospitales/CNH_2024.zip` (CNH 2024 snapshot)
-- `CatalogoNacionalHospitales/metadatos_2024.zip` (CNH 2024 reference metadata)
+- `CatalogoNacionalHospitales/metadatos_2024.zip` (CNH 2024 reference documentation; listed by `datasets`, not queried by any command)
 - `CatCentrosAP/2026_C__Catalogo_de_Centros_AP_txt.zip` (SIAP AP 2026 snapshot)
 - `CatDUE/2025_C__Catalogo_de_disp_urg_txt.zip` (DUE 2025 snapshot)
 
 **Limitations and attribution**:
 - These catalogs are **annual snapshots**, not live real-time feeds.
 - No explicit SPDX license file is included inside the upstream ZIP archives; reuse of the underlying public microdata is subject to Spain's Ministry of Health legal notice (`https://www.sanidad.gob.es/avisoLegal/home.htm`).
-- In SIAP (Primary Care and Emergency Care) catalogs, Ceuta and Melilla are grouped under CCAA code `18` (`CEUTA y MELILLA (INGESA)`); filter by `--province 51` (Ceuta) or `--province 52` (Melilla) to separate them.
+- In SIAP (Primary Care and Emergency Care) catalogs, Ceuta and Melilla are grouped under CCAA code `18` (`CEUTA y MELILLA (INGESA)`). `--ccaa Ceuta` and `--ccaa Melilla` separate them by province and add a note; `--ccaa 18` returns both.
+- 41 rows of `ESTRUCTURA FUNCIONAL.txt` describe a hospital complex, not one hospital. They are not shown; `hospital <codcnh>` warns when the hospital belongs to one of those complexes.
 
 ## Network, Caching, and Security
 
